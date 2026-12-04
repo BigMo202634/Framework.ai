@@ -7,7 +7,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  exportUrl, getCaptions, getJob, getTranscript, getWaveform, planEdit, proxyUrl, sendChat, startRender,
+  contactSheetUrl, exportUrl, getCaptions, getJob, getTaste, getTranscript, getWaveform, proxyUrl, runAutoEdit, sendChat, startRender,
   type Aspect, type CapLine, type CaptionSettings, type CaptionStyle, type EditRequest, type Job, type MediaSummary, type Plan,
   type ReferenceStyle, type Waveform, type Word,
 } from "@/lib/api";
@@ -73,6 +73,8 @@ export default function Editor({ media }: { media: MediaSummary }) {
   const [mode, setMode] = useState<string | null>(null);
   const [leftTab, setLeftTab] = useState<"clip" | "cuts" | "captions" | "style">("cuts");
   const [capLines, setCapLines] = useState<CapLine[]>([]);
+  // The auto edit's steps while it runs: names, and the index of the one running now.
+  const [steps, setSteps] = useState<{ names: string[]; at: number; message: string } | null>(null);
   const preview = useRef<PreviewHandle | null>(null);
   const planRef = useRef<Plan | null>(null);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -140,9 +142,12 @@ export default function Editor({ media }: { media: MediaSummary }) {
 
   const autoEdit = useCallback(async (r: EditRequest) => {
     setError(null);
-    setBusy(r.creative_cuts ? "Listening to your video and making the first cut… (first time: a few minutes)" : "Making the first cut…");
+    setBusy("Making the edit…");
     try {
-      const res = await planEdit(media.media_id, r);
+      const res = await runAutoEdit(media.media_id, r, (j) => {
+        if (j.stages?.length) setSteps({ names: j.stages, at: j.stage ?? 0, message: j.message });
+        if (j.message) setBusy(j.message);
+      });
       // Keep the caption look the user chose when the auto edit is redone.
       commit(normalize({ ...res.plan, captions: planRef.current?.captions ?? res.plan.captions }));
       setWarnings(res.validation.warnings);
@@ -154,6 +159,7 @@ export default function Editor({ media }: { media: MediaSummary }) {
       fail(e);
     } finally {
       setBusy(null);
+      setSteps(null);
     }
   }, [media.media_id, commit, loadSide]);
 
@@ -169,12 +175,21 @@ export default function Editor({ media }: { media: MediaSummary }) {
         return;
       } catch { /* fall through to a fresh edit */ }
     }
-    void autoEdit({ aspect: "9:16", remove_silences: true, punch_ins: true, creative_cuts: true });
+    // First edit of a new video: follow the user's taste profile when they have one.
+    const first: EditRequest = { aspect: "9:16", remove_silences: true, punch_ins: true, creative_cuts: true };
+    getTaste()
+      .then((t) => {
+        if (!t.enabled || !t.profile) return first;
+        setMessages([{ from: "editor", text: `Editing with your taste. ${t.profile.summary}` }]);
+        return { ...first, ...t.profile.suggested };
+      })
+      .catch(() => first)
+      .then((r) => { setReq(r); void autoEdit(r); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // A reference video's pacing and shape, applied as a fresh auto edit.
-  const matchStyle = useCallback((st: ReferenceStyle) => {
+  const matchStyle = useCallback((st: Pick<ReferenceStyle, "suggested" | "summary">) => {
     const next: EditRequest = { ...req, ...st.suggested, remove_silences: true };
     setReq(next);
     setMessages((m) => [...m, { from: "editor", text: `Matching your reference: ${st.summary}` }]);
@@ -435,13 +450,36 @@ export default function Editor({ media }: { media: MediaSummary }) {
                   </div>
                   <p className="text-neutral-500">Drag a clip&apos;s left or right edge on the timeline to trim it.</p>
                 </div>
-              ) : <p className="text-xs text-neutral-500">Click a clip on the timeline to adjust it.</p>
+              ) : (
+                <div className="space-y-2 text-xs text-neutral-500">
+                  <p>Click a clip on the timeline to adjust it.</p>
+                  {media.info.video && (
+                    <>
+                      <p className="pt-2 text-neutral-400">Your footage at a glance (this is what the AI director sees):</p>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={contactSheetUrl(media.media_id)} alt="12 frames from across your video" className="w-full rounded border border-white/10" />
+                    </>
+                  )}
+                </div>
+              )
             )}
           </div>
         </aside>
 
         <section className="flex min-h-0 flex-col">
-          <div className="min-h-0 flex-1">
+          <div className="relative min-h-0 flex-1">
+            {steps && (
+              <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0d0f14]/85">
+                <ol className="w-72 space-y-2 rounded-lg border border-white/10 bg-[#111319] p-4 text-sm">
+                  {steps.names.map((name, i) => (
+                    <li key={name} className={`flex items-center gap-2 ${i < steps.at ? "text-neutral-500" : i === steps.at ? "text-white" : "text-neutral-600"}`}>
+                      <span className="w-4 text-center">{i < steps.at ? "✓" : i === steps.at ? <span className="inline-block animate-pulse text-violet-400">●</span> : "○"}</span>
+                      {i === steps.at ? steps.message || name : name}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
             {plan && (
               <Preview ref={preview} src={proxyUrl(media.media_id)} plan={plan}
                 sourceRatio={media.width / Math.max(1, media.height)} onTime={setPlayhead} onPlayingChange={setPlaying}>

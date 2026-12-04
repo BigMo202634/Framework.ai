@@ -115,6 +115,9 @@ def test_api_imports_and_measures_reference(client, tmp_path, monkeypatch):
     assert ref["style"]["suggested"]["aspect"] == "16:9"
     listed = client.get("/api/references").json()
     assert [x["media_id"] for x in listed] == [job["media_id"]]
+    # A new reference joins the taste profile straight away.
+    taste = client.get("/api/taste").json()
+    assert taste["reference_ids"] == [job["media_id"]] and taste["profile"]["references"] == 1
     # The reference is also normal media, so the editor can preview it.
     assert client.get(f"/api/media/{job['media_id']}").json()["original_name"] == "My favourite edit"
 

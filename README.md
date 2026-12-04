@@ -78,6 +78,12 @@ Your edit is saved in the browser, and `/editor?m=<media id>` reopens it.
 
 Open the **Style** tab and paste a public YouTube or Instagram link. The backend downloads a small copy with yt-dlp (up to 15 minutes, 720p), measures how often it cuts and how long its pauses are, and shows a summary such as "a fast-paced vertical video: a new shot about every 1.8s". **Match this style** redoes the auto edit with that pacing and shape; Ctrl+Z brings your old edit back. Reference videos stay in `backend/storage/` and are never put into your export. Use them for study only, since YouTube's and Instagram's terms limit downloading. Change the limits with `FRAMEWORK_REFERENCE_MAX_MINUTES` and `FRAMEWORK_REFERENCE_MAX_HEIGHT`.
 
+**Your taste.** Every video you study joins your taste profile (untick it in the Style tab to leave it out). The profile combines them into typical pacing, pauses and shape. New videos are edited with your taste automatically, and the Claude director reads it too, so it knows whether you like tight or relaxed edits. It is stored in `backend/storage/taste.json`.
+
+**The director looks at your footage.** Before the Claude director decides what to cut, FRAMEWORK makes a contact sheet: 12 frames from across the video in one image. Claude sees it next to the transcript. You can see it in the **Clip** tab when no clip is selected.
+
+**The auto edit runs in stages** (listening, transcribing, looking, deciding, building, checking) and the editor shows each one as it happens. Every run is logged in `backend/storage/<media id>/progress.jsonl`.
+
 ### Claude runs on the server's key
 
 Users never need a Claude account. The Claude editor and director use the `ANTHROPIC_API_KEY` in `backend/.env`, which stays on the server and is never sent to the browser. `/api/health` shows `"claude": true` when it is set.
@@ -90,6 +96,10 @@ Users never need a Claude account. The Claude editor and director use the `ANTHR
 | POST | `/api/references` | Fetch a YouTube/Instagram link and measure its style; returns a job |
 | GET | `/api/references` | Reference videos that finished measuring |
 | GET | `/api/references/{id}` | One reference: title, link and measured style |
+| GET / PUT | `/api/taste` | Your taste profile, and which references make it up |
+| POST | `/api/media/{id}/autoedit` | Make the first cut in stages, as a job (poll `/api/jobs/{job_id}`) |
+| GET | `/api/media/{id}/autoedit/{job_id}` | The finished auto edit's plan |
+| GET | `/api/media/{id}/contact.jpg` | 12 frames from across the video in one image |
 | POST | `/api/media` | Upload and inspect a video |
 | GET / DELETE | `/api/media/{id}` | Read or delete an import |
 | POST | `/api/media/{id}/analyze` | Loudness and silence detection |

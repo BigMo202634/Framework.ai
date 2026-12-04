@@ -33,6 +33,9 @@ class Job(BaseModel):
     message: str = ""
     error: str | None = None
     output: str | None = None  # filename inside the media folder
+    # Staged jobs (the auto edit) list their steps here; stage is the one running now.
+    stages: list[str] = []
+    stage: int = -1
     created_at: float
     updated_at: float
 

@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import logging
 import shutil
+import json
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile
@@ -32,7 +35,11 @@ from app.engine.validate import ValidationResult, validate_plan
 from app.jobs import Job, JobStore
 from app.media.probe import MediaInfo, ProbeError, probe
 from app.media.preview import WAVEFORM_RATE, PreviewError, make_proxy, waveform
+from app.media.contact import ContactError, contact_sheet
 from app.media.reference import Reference, ReferenceError, check_url, download, measure, scene_cuts
+from app.media.taste import Taste, build_profile
+from app.media.taste import load as load_taste
+from app.media.taste import save as save_taste
 from app.media.storage import LocalStorage, MediaNotFound, UploadTooLarge
 
 log = logging.getLogger("framework")
@@ -220,9 +227,32 @@ def _transcript(storage: LocalStorage, settings: Settings, media_id: str, info: 
     return result
 
 
+def _sheet(storage: LocalStorage, settings: Settings, media_id: str, info: MediaInfo) -> bytes | None:
+    """Contact sheet JPEG bytes, or None if the video has no picture or FFmpeg can't make one."""
+    if info.video is None:
+        return None
+    try:
+        path = contact_sheet(storage.source_path(media_id), storage.folder(media_id), info.duration_s,
+                             settings.ffmpeg_path)
+    except ContactError as exc:
+        log.warning("Contact sheet failed for %s: %s", media_id, exc)
+        return None
+    return path.read_bytes()
+
+
+def _noop_stage(_: str) -> None:
+    pass
+
+
 def _creative(storage: LocalStorage, settings: Settings, media_id: str, info: MediaInfo,
-              warnings: list[str], prefer: str | None = None) -> CreativeCuts | None:
-    """Transcript + creative director decisions. Cached per director so a replan costs nothing."""
+              warnings: list[str], prefer: str | None = None,
+              stage: Callable[[str], None] = _noop_stage) -> CreativeCuts | None:
+    """Transcript + creative director decisions. Cached per director and taste, so a replan costs nothing.
+
+    `stage` is told when each slow step starts ("transcribe", "look", "direct") so the auto edit
+    job can show progress.
+    """
+    stage("transcribe")
     try:
         transcript = _transcript(storage, settings, media_id, info)
     except TranscribeError as exc:
@@ -232,18 +262,27 @@ def _creative(storage: LocalStorage, settings: Settings, media_id: str, info: Me
     if transcript is None:
         return None
     director = get_director(prefer, settings.anthropic_api_key)
+    taste = load_taste(settings.storage_dir)
     name = f"direction_{director.name}.json"
     cached = storage.load_json(media_id, name)
-    if cached and cached.get("words") == len(transcript.words):
+    if (cached and cached.get("words") == len(transcript.words)
+            and cached.get("taste", "none") == taste.fingerprint()):
         direction = Direction(**cached["direction"])
     else:
+        sheet = None
+        if director.name == "claude":  # only Claude can look at pictures
+            stage("look")
+            sheet = _sheet(storage, settings, media_id, info)
+        stage("direct")
         try:
-            direction = director.direct(transcript)
+            direction = director.direct(transcript, taste=taste.director_notes(), sheet=sheet)
+            storage.save_json(media_id, name, {"words": len(transcript.words), "taste": taste.fingerprint(),
+                                               "direction": direction.model_dump()})
         except Exception as exc:  # Claude unreachable: the free rules still do the basics
             log.warning("Director failed, using rules: %s", exc)
             warnings.append("The AI director was unavailable, so only the basic rules were used.")
+            # Not cached, so the next edit tries Claude again (e.g. after credits are added).
             direction = get_director("rules").direct(transcript)
-        storage.save_json(media_id, name, {"words": len(transcript.words), "direction": direction.model_dump()})
     return creative_cuts(transcript, direction, info.duration_s)
 
 
@@ -373,6 +412,96 @@ def plan_edit(media_id: str, request: EditRequest = EditRequest(),
     return PlanResponse(plan=plan, validation=validation, source_duration_s=info.duration_s)
 
 
+# The auto edit as named stages, in the order they run. Stages that don't apply (no audio,
+# no Claude key, cached results) are marked done straight away.
+AUTOEDIT_STAGES = {
+    "listen": "Listening for silences",
+    "transcribe": "Writing down every word",
+    "look": "Looking at your footage",
+    "direct": "Deciding what to cut",
+    "build": "Building the timeline",
+    "check": "Checking the edit",
+}
+
+
+def _progress_line(storage: LocalStorage, media_id: str, job_id: str, stage: str, message: str) -> None:
+    """Append one line to the media folder's progress.jsonl: a history of every auto edit run."""
+    line = json.dumps({"time": round(time.time(), 3), "job_id": job_id, "stage": stage, "message": message})
+    with (storage.folder(media_id) / "progress.jsonl").open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+@app.post("/api/media/{media_id}/autoedit", response_model=Job, status_code=202)
+def start_autoedit(media_id: str, request: EditRequest = EditRequest(),
+                   settings: Settings = Depends(get_settings), storage: LocalStorage = Depends(get_storage),
+                   jobs: JobStore = Depends(get_jobs), brain: MockEditorBrain = Depends(get_brain)) -> Job:
+    """Make the first cut in the background, stage by stage.
+
+    Poll GET /api/jobs/{job_id}: `stages` lists the steps and `stage` is the one running. When the
+    job is done, GET /api/media/{media_id}/autoedit/{job_id} returns the plan, like POST .../plan.
+    """
+    info = _load_info(storage, media_id)
+    keys = list(AUTOEDIT_STAGES)
+
+    def work(job: Job, update) -> str:
+        job.stages = list(AUTOEDIT_STAGES.values())
+
+        def stage(key: str) -> None:
+            job.stage = keys.index(key)
+            message = AUTOEDIT_STAGES[key]
+            if key == "transcribe" and storage.load_json(media_id, "transcript.json") is None and settings.whisper_model:
+                message += " (first time: a few minutes)"
+            update(job.stage / len(keys), message)
+            _progress_line(storage, media_id, job.job_id, key, message)
+
+        stage("listen")
+        audio = _analysis(storage, settings, media_id, info)
+        warnings: list[str] = []
+        creative = _creative(storage, settings, media_id, info, warnings, stage=stage) if request.creative_cuts else None
+        stage("build")
+        plan = brain.plan(media_id, info, audio, request, creative)
+        stage("check")
+        validation = validate_plan(plan, info, media_id)
+        validation.warnings = warnings + validation.warnings
+        storage.save_json(media_id, "plan.json", plan.model_dump())
+        name = f"autoedit_{job.job_id[:8]}.json"
+        storage.save_json(media_id, name, PlanResponse(plan=plan, validation=validation,
+                                                       source_duration_s=info.duration_s).model_dump())
+        _progress_line(storage, media_id, job.job_id, "done", plan.summary)
+        job.stage = len(keys)
+        return name
+
+    return jobs.submit(media_id, "autoedit", work)
+
+
+@app.get("/api/media/{media_id}/autoedit/{job_id}", response_model=PlanResponse)
+def get_autoedit(media_id: str, job_id: str, storage: LocalStorage = Depends(get_storage)) -> PlanResponse:
+    if not (len(job_id) == 32 and all(c in "0123456789abcdef" for c in job_id)):
+        raise HTTPException(404, "Auto edit not found")
+    try:
+        data = storage.load_json(media_id, f"autoedit_{job_id[:8]}.json")
+    except MediaNotFound as exc:
+        raise HTTPException(404, "Auto edit not found") from exc
+    if data is None:
+        raise HTTPException(404, "Auto edit not found (it may still be running)")
+    return PlanResponse(**data)
+
+
+@app.get("/api/media/{media_id}/contact.jpg")
+def get_contact_sheet(media_id: str, settings: Settings = Depends(get_settings),
+                      storage: LocalStorage = Depends(get_storage)) -> FileResponse:
+    """12 frames from across the video in one image (made on first request, then cached)."""
+    info = _load_info(storage, media_id)
+    if info.video is None:
+        raise HTTPException(422, "This file has no picture")
+    try:
+        path = contact_sheet(storage.source_path(media_id), storage.folder(media_id), info.duration_s,
+                             settings.ffmpeg_path)
+    except ContactError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return FileResponse(path, media_type="image/jpeg")
+
+
 class RenderRequest(BaseModel):
     plan: EditPlan | None = None       # render this exact plan (e.g. after the user tweaks it)
     request: EditRequest = EditRequest()  # or let the brain make one
@@ -477,6 +606,12 @@ def import_reference(body: ReferenceRequest, settings: Settings = Depends(get_se
                           Reference(media_id=media_id, url=meta["url"], site=site, title=meta["title"],
                                     uploader=meta["uploader"], style=style).model_dump())
         log.info("Reference %s from %s: %s", media_id, site, style.summary)
+        # Every new reference joins the taste profile; the Style tab can take it out again.
+        taste = load_taste(settings.storage_dir)
+        ids = [i for i in taste.reference_ids if i != media_id] + [media_id]
+        refs = _measured_refs(storage, ids)
+        save_taste(settings.storage_dir, Taste(enabled=taste.enabled, reference_ids=[r.media_id for r in refs],
+                                               profile=build_profile(refs)))
         return "reference.json"
 
     return jobs.submit(media_id, "reference", work)
@@ -498,6 +633,49 @@ def get_reference(media_id: str, storage: LocalStorage = Depends(get_storage)) -
     if data is None:
         raise HTTPException(404, "Reference not found")
     return Reference(**data)
+
+
+# ---------------------------------------------------------------- taste profile
+
+class TasteUpdate(BaseModel):
+    enabled: bool = True
+    reference_ids: list[str]
+
+
+def _measured_refs(storage: LocalStorage, ids: list[str]) -> list[Reference]:
+    refs = []
+    for i in dict.fromkeys(ids):  # keep order, drop repeats
+        try:
+            data = storage.load_json(i, "reference.json")
+        except MediaNotFound:
+            continue
+        if data and data.get("style"):
+            refs.append(Reference(**data))
+    return refs
+
+
+@app.get("/api/taste", response_model=Taste)
+def get_taste(settings: Settings = Depends(get_settings), storage: LocalStorage = Depends(get_storage)) -> Taste:
+    """The user's taste profile. References that were deleted drop out automatically."""
+    taste = load_taste(settings.storage_dir)
+    refs = _measured_refs(storage, taste.reference_ids)
+    if [r.media_id for r in refs] != taste.reference_ids:
+        taste = Taste(enabled=taste.enabled, reference_ids=[r.media_id for r in refs], profile=build_profile(refs))
+        save_taste(settings.storage_dir, taste)
+    return taste
+
+
+@app.put("/api/taste", response_model=Taste)
+def set_taste(body: TasteUpdate, settings: Settings = Depends(get_settings),
+              storage: LocalStorage = Depends(get_storage)) -> Taste:
+    """Choose which reference videos make up your taste, and whether new edits follow it."""
+    refs = _measured_refs(storage, body.reference_ids)
+    unknown = set(body.reference_ids) - {r.media_id for r in refs}
+    if unknown:
+        raise HTTPException(422, "Some of those reference videos don't exist or haven't finished measuring")
+    taste = Taste(enabled=body.enabled, reference_ids=[r.media_id for r in refs], profile=build_profile(refs))
+    save_taste(settings.storage_dir, taste)
+    return taste
 
 
 # ---------------------------------------------------------------- timeline chat

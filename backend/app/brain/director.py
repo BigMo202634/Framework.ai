@@ -16,6 +16,7 @@ source-time intervals for the timeline.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -96,7 +97,8 @@ class RuleDirector:
         self.max_retake_words = max_retake_words
         self.sentence_similarity = sentence_similarity
 
-    def direct(self, transcript: Transcript) -> Direction:
+    def direct(self, transcript: Transcript, taste: str | None = None, sheet: bytes | None = None) -> Direction:
+        # The rules only look at words; taste and pictures are for the Claude director.
         words = transcript.words
         cuts = (self.fillers(words) + self.stutters(words) + self.retakes(words)
                 + self.repeated_sentences(words))
@@ -235,6 +237,9 @@ Your job:
 You also get "rule findings": cuts a simple detector suggests. Use them as hints; drop any that
 would hurt the edit, and add what they miss.
 
+You may also get the creator's taste (learned from videos they like) and a contact sheet of
+frames from the video. Let the taste guide how tight or relaxed the edit is, within rules 1-5.
+
 Return cuts as inclusive word index ranges. Keep each reason under 12 words."""
 
 _SCHEMA = {
@@ -288,11 +293,24 @@ class ClaudeDirector:
         self.client = client
         self.rules = RuleDirector()
 
-    def direct(self, transcript: Transcript) -> Direction:
+    def direct(self, transcript: Transcript, taste: str | None = None, sheet: bytes | None = None) -> Direction:
+        """taste: the creator's taste notes; sheet: a contact sheet JPEG of the footage."""
         if not transcript.words:
             return Direction(director=self.name)
         hints = self.rules.direct(transcript).cuts
         hint_text = "\n".join(f"{c.first}-{c.last} {c.kind}: {c.reason}" for c in hints) or "(none)"
+        text = f"Transcript:\n{describe_transcript(transcript)}\n\nRule findings:\n{hint_text}"
+        if taste:
+            text += f"\n\nThe creator's taste, learned from videos they like:\n{taste}"
+        content: str | list = text
+        if sheet:
+            content = [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                             "data": base64.b64encode(sheet).decode()}},
+                {"type": "text", "text": "Above: 12 frames taken evenly through the video, left to right, "
+                                         "top to bottom. Use them to understand the setting and who is "
+                                         "on screen; cut decisions still come from the transcript.\n\n" + text},
+            ]
         response = self.client.beta.messages.create(
             model=self.model,
             max_tokens=8000,
@@ -302,8 +320,7 @@ class ClaudeDirector:
             output_config={"effort": "medium", "format": {"type": "json_schema", "schema": _SCHEMA}},
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
-            messages=[{"role": "user", "content":
-                       f"Transcript:\n{describe_transcript(transcript)}\n\nRule findings:\n{hint_text}"}],
+            messages=[{"role": "user", "content": content}],
         )
         if response.stop_reason == "refusal":
             log.warning("Director declined; falling back to rules")

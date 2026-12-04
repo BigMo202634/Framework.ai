@@ -87,6 +87,8 @@ export type Job = {
   message: string;
   error: string | null;
   output: string | null;
+  stages?: string[]; // staged jobs (the auto edit): step names, and the one running now
+  stage?: number;
 };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
@@ -177,6 +179,47 @@ export type Reference = {
 export const importReference = (url: string) =>
   call<Job>(`/api/references`, { method: "POST", body: JSON.stringify({ url }) });
 export const getReference = (mediaId: string) => call<Reference>(`/api/references/${mediaId}`);
+
+export type Taste = {
+  enabled: boolean;
+  reference_ids: string[];
+  profile: {
+    references: number;
+    pace: "fast" | "medium" | "slow";
+    cuts_per_minute: number;
+    median_shot_s: number;
+    median_pause_s: number | null;
+    aspect: Aspect;
+    suggested: ReferenceStyle["suggested"];
+    summary: string;
+    notes: string[];
+  } | null;
+};
+export const getTaste = () => call<Taste>(`/api/taste`);
+export const setTaste = (referenceIds: string[], enabled: boolean) =>
+  call<Taste>(`/api/taste`, { method: "PUT", body: JSON.stringify({ reference_ids: referenceIds, enabled }) });
+
+// ------------------------------------------------------------------ staged auto edit
+
+export const startAutoEdit = (mediaId: string, req: EditRequest) =>
+  call<Job>(`/api/media/${mediaId}/autoedit`, { method: "POST", body: JSON.stringify(req) });
+export const getAutoEdit = (mediaId: string, jobId: string) =>
+  call<PlanResponse>(`/api/media/${mediaId}/autoedit/${jobId}`);
+
+/** Run the auto edit as a background job, reporting each poll, and resolve with the plan. */
+export async function runAutoEdit(mediaId: string, req: EditRequest, onJob: (job: Job) => void): Promise<PlanResponse> {
+  let job = await startAutoEdit(mediaId, req);
+  onJob(job);
+  while (job.status === "queued" || job.status === "running") {
+    await new Promise((r) => setTimeout(r, 700));
+    job = await getJob(job.job_id);
+    onJob(job);
+  }
+  if (job.status === "failed") throw new Error(job.error ?? "The auto edit failed");
+  return getAutoEdit(mediaId, job.job_id);
+}
+
+export const contactSheetUrl = (mediaId: string) => `${API_URL}/api/media/${mediaId}/contact.jpg`;
 export const listReferences = () => call<Reference[]>(`/api/references`);
 
 export const exportUrl = (job: Job) => `${API_URL}/api/media/${job.media_id}/exports/${job.output}`;

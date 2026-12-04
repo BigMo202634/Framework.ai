@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     # Read from ANTHROPIC_API_KEY (environment or backend/.env). Optional.
     anthropic_api_key: str | None = Field(None, validation_alias="ANTHROPIC_API_KEY")
 
+    # Reference videos (YouTube / Instagram links): longest video we'll fetch, and the
+    # resolution we download at. Small is enough to measure cuts and pauses.
+    reference_max_minutes: int = 15
+    reference_max_height: int = 720
+
     # Containers we accept on import. Checked by extension first, then confirmed by ffprobe.
     allowed_extensions: set[str] = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".mxf"}
 

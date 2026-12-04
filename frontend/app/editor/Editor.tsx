@@ -8,13 +8,15 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   exportUrl, getCaptions, getJob, getTranscript, getWaveform, planEdit, proxyUrl, sendChat, startRender,
-  type Aspect, type CapLine, type CaptionSettings, type CaptionStyle, type EditRequest, type Job, type MediaSummary, type Plan, type Waveform, type Word,
+  type Aspect, type CapLine, type CaptionSettings, type CaptionStyle, type EditRequest, type Job, type MediaSummary, type Plan,
+  type ReferenceStyle, type Waveform, type Word,
 } from "@/lib/api";
 import {
   MAX_ZOOM, planDur, remove, restore, segAt, segDur, setClip, short, split, timecode, togglePunch, trim,
 } from "@/lib/timeline";
 import CaptionOverlay from "./CaptionOverlay";
 import Preview, { type PreviewHandle } from "./Preview";
+import ReferencePanel from "./ReferencePanel";
 import Timeline from "./Timeline";
 
 const ASPECTS: { value: Aspect; label: string }[] = [
@@ -69,7 +71,7 @@ export default function Editor({ media }: { media: MediaSummary }) {
   const [messages, setMessages] = useState<Msg[]>([]);
   const [draft, setDraft] = useState("");
   const [mode, setMode] = useState<string | null>(null);
-  const [leftTab, setLeftTab] = useState<"clip" | "cuts" | "captions">("cuts");
+  const [leftTab, setLeftTab] = useState<"clip" | "cuts" | "captions" | "style">("cuts");
   const [capLines, setCapLines] = useState<CapLine[]>([]);
   const preview = useRef<PreviewHandle | null>(null);
   const planRef = useRef<Plan | null>(null);
@@ -170,6 +172,14 @@ export default function Editor({ media }: { media: MediaSummary }) {
     void autoEdit({ aspect: "9:16", remove_silences: true, punch_ins: true, creative_cuts: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A reference video's pacing and shape, applied as a fresh auto edit.
+  const matchStyle = useCallback((st: ReferenceStyle) => {
+    const next: EditRequest = { ...req, ...st.suggested, remove_silences: true };
+    setReq(next);
+    setMessages((m) => [...m, { from: "editor", text: `Matching your reference: ${st.summary}` }]);
+    void autoEdit(next);
+  }, [req, autoEdit]);
 
   // ------------------------------------------------------------------ editing actions
   const seek = useCallback((t: number) => { preview.current?.seek(t); setPlayhead(t); }, []);
@@ -324,14 +334,19 @@ export default function Editor({ media }: { media: MediaSummary }) {
       <div className="grid min-h-0 min-w-0 grid-cols-[260px_minmax(0,1fr)_320px]">
         <aside className="flex min-h-0 flex-col border-r border-white/10 bg-[#111319] text-sm">
           <div className="flex border-b border-white/10">
-            {(["cuts", "captions", "clip"] as const).map((t) => (
+            {(["cuts", "captions", "style", "clip"] as const).map((t) => (
               <button key={t} onClick={() => setLeftTab(t)}
-                className={`flex-1 px-2 py-2 text-xs ${leftTab === t ? "border-b-2 border-violet-400 text-white" : "text-neutral-500"}`}>
-                {t === "cuts" ? `Cuts${plan?.removed.length ? ` (${plan.removed.length})` : ""}` : t === "captions" ? "Captions" : "Clip"}
+                className={`flex-1 px-1 py-2 text-xs ${leftTab === t ? "border-b-2 border-violet-400 text-white" : "text-neutral-500"}`}>
+                {t === "cuts" ? `Cuts${plan?.removed.length ? ` (${plan.removed.length})` : ""}`
+                  : t === "captions" ? "Captions" : t === "style" ? "Style" : "Clip"}
               </button>
             ))}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
+            {/* Kept mounted so a download in progress survives switching tabs. */}
+            <div className={leftTab === "style" ? "" : "hidden"}>
+              <ReferencePanel disabled={!!busy} onMatch={matchStyle} />
+            </div>
             {leftTab === "cuts" && plan && (
               <>
                 {plan.message && <p className="mb-3 rounded bg-violet-500/10 p-2 text-xs text-violet-200">Message: {plan.message}</p>}

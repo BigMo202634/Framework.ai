@@ -74,11 +74,22 @@ http://localhost:3000 is the landing page; **Start editing** opens the editor at
 
 Your edit is saved in the browser, and `/editor?m=<media id>` reopens it.
 
+### Copy the style of a video you like
+
+Open the **Style** tab and paste a public YouTube or Instagram link. The backend downloads a small copy with yt-dlp (up to 15 minutes, 720p), measures how often it cuts and how long its pauses are, and shows a summary such as "a fast-paced vertical video: a new shot about every 1.8s". **Match this style** redoes the auto edit with that pacing and shape; Ctrl+Z brings your old edit back. Reference videos stay in `backend/storage/` and are never put into your export. Use them for study only, since YouTube's and Instagram's terms limit downloading. Change the limits with `FRAMEWORK_REFERENCE_MAX_MINUTES` and `FRAMEWORK_REFERENCE_MAX_HEIGHT`.
+
+### Claude runs on the server's key
+
+Users never need a Claude account. The Claude editor and director use the `ANTHROPIC_API_KEY` in `backend/.env`, which stays on the server and is never sent to the browser. `/api/health` shows `"claude": true` when it is set.
+
 ## API (v0.7)
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/health` | Checks FFmpeg/FFprobe are installed |
+| GET | `/api/health` | Checks FFmpeg/FFprobe are installed and whether Claude is on |
+| POST | `/api/references` | Fetch a YouTube/Instagram link and measure its style; returns a job |
+| GET | `/api/references` | Reference videos that finished measuring |
+| GET | `/api/references/{id}` | One reference: title, link and measured style |
 | POST | `/api/media` | Upload and inspect a video |
 | GET / DELETE | `/api/media/{id}` | Read or delete an import |
 | POST | `/api/media/{id}/analyze` | Loudness and silence detection |

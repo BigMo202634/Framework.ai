@@ -59,9 +59,12 @@ class JobStore:
 
     def get(self, job_id: str) -> Job:
         path = self._path(job_id)
-        if not path.is_file():
-            raise KeyError(job_id)
-        return Job(**json.loads(path.read_text()))
+        # Read under the same lock as save(): on Windows, replacing a file that another thread
+        # has open fails, which used to leave a finished job stuck at "running".
+        with self._lock:
+            if not path.is_file():
+                raise KeyError(job_id)
+            return Job(**json.loads(path.read_text()))
 
     def submit(self, media_id: str, kind: str, fn: Callable[[Job, Callable[[float, str], None]], str]) -> Job:
         now = time.time()

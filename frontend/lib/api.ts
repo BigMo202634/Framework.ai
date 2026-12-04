@@ -31,6 +31,9 @@ export type EditRequest = {
   remove_silences: boolean;
   punch_ins: boolean;
   creative_cuts: boolean;
+  // Optional pacing; set by "Match this style" from a reference video.
+  padding_s?: number;
+  keep_pauses_under_s?: number;
 };
 
 export type Segment = { src_in: number; src_out: number; zoom: number; focus_x?: number; focus_y?: number; reason: string };
@@ -144,6 +147,37 @@ export const fontUrl = (file: string) => `${API_URL}/api/fonts/${file}`;
 export const proxyUrl = (mediaId: string) => `${API_URL}/api/media/${mediaId}/proxy.mp4`;
 
 export const getJob = (jobId: string) => call<Job>(`/api/jobs/${jobId}`);
+
+// ------------------------------------------------------------------ reference videos
+
+export type ReferenceStyle = {
+  duration_s: number;
+  shot_count: number;
+  cuts_per_minute: number;
+  avg_shot_s: number;
+  median_shot_s: number;
+  speech_ratio: number | null;
+  median_pause_s: number | null;
+  orientation: string;
+  pace: "fast" | "medium" | "slow";
+  suggested: { aspect: Aspect; punch_ins: boolean; keep_pauses_under_s: number; padding_s: number };
+  summary: string;
+};
+
+export type Reference = {
+  media_id: string;
+  url: string;
+  site: "YouTube" | "Instagram";
+  title: string;
+  uploader: string | null;
+  style: ReferenceStyle | null;
+};
+
+/** Start fetching a YouTube or Instagram link; poll the returned job, then getReference(job.media_id). */
+export const importReference = (url: string) =>
+  call<Job>(`/api/references`, { method: "POST", body: JSON.stringify({ url }) });
+export const getReference = (mediaId: string) => call<Reference>(`/api/references/${mediaId}`);
+export const listReferences = () => call<Reference[]>(`/api/references`);
 
 export const exportUrl = (job: Job) => `${API_URL}/api/media/${job.media_id}/exports/${job.output}`;
 

@@ -55,6 +55,18 @@ class LocalStorage:
             raise
         return media_id, dest
 
+    def create(self) -> tuple[str, Path]:
+        """New empty media folder, for media we fetch ourselves (e.g. a reference video link)."""
+        media_id = uuid.uuid4().hex
+        folder = self._dir(media_id)
+        folder.mkdir(parents=True)
+        return media_id, folder
+
+    def ids_with(self, name: str) -> list[str]:
+        """Media ids whose folder holds the given file, newest first."""
+        found = [p.parent for p in self.root.glob(f"*/{name}") if _MEDIA_ID.match(p.parent.name)]
+        return [p.name for p in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)]
+
     def folder(self, media_id: str) -> Path:
         folder = self._dir(media_id)
         if not folder.is_dir():

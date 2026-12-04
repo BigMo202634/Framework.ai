@@ -32,6 +32,7 @@ from app.engine.validate import ValidationResult, validate_plan
 from app.jobs import Job, JobStore
 from app.media.probe import MediaInfo, ProbeError, probe
 from app.media.preview import WAVEFORM_RATE, PreviewError, make_proxy, waveform
+from app.media.reference import Reference, ReferenceError, check_url, download, measure, scene_cuts
 from app.media.storage import LocalStorage, MediaNotFound, UploadTooLarge
 
 log = logging.getLogger("framework")
@@ -105,6 +106,9 @@ def health(settings: Settings = Depends(get_settings)) -> dict:
         "version": app.version,
         "ffprobe": shutil.which(settings.ffprobe_path) is not None,
         "ffmpeg": shutil.which(settings.ffmpeg_path) is not None,
+        # True when the server's own Claude API key is set. Users never need a Claude account:
+        # the key lives only here on the backend and is never sent to the browser.
+        "claude": bool(settings.anthropic_api_key),
     }
 
 
@@ -429,6 +433,71 @@ def download_export(media_id: str, name: str, storage: LocalStorage = Depends(ge
     if not path.is_file():
         raise HTTPException(404, "Export not found")
     return FileResponse(path, media_type="video/mp4", filename=name)
+
+
+# ---------------------------------------------------------------- reference videos
+
+class ReferenceRequest(BaseModel):
+    url: str
+
+
+@app.post("/api/references", response_model=Job, status_code=202)
+def import_reference(body: ReferenceRequest, settings: Settings = Depends(get_settings),
+                     storage: LocalStorage = Depends(get_storage), jobs: JobStore = Depends(get_jobs)) -> Job:
+    """Fetch a YouTube or Instagram video the user likes and measure its editing style.
+
+    Runs in the background: poll GET /api/jobs/{job_id}, then read GET /api/references/{media_id}.
+    """
+    try:
+        url, site = check_url(body.url)
+    except ReferenceError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    media_id, folder = storage.create()
+    storage.save_json(media_id, "reference.json", Reference(media_id=media_id, url=url, site=site,
+                                                            title="Downloading…").model_dump())
+
+    def work(job: Job, update) -> str:
+        try:
+            update(0.0, f"Downloading from {site}")
+            meta = download(url, folder, settings.ffmpeg_path, settings.reference_max_minutes * 60,
+                            settings.reference_max_height,
+                            on_progress=lambda p: update(p * 0.6, f"Downloading from {site} {int(p * 100)}%"))
+            src = storage.source_path(media_id)
+            info = probe(src, settings.ffprobe_path)
+            storage.save_info(media_id, info, meta["title"])
+            update(0.65, "Measuring the cuts")
+            cuts = scene_cuts(src, settings.ffmpeg_path)
+            update(0.85, "Measuring the pauses")
+            audio = _analysis(storage, settings, media_id, info) if info.audio else None
+            style = measure(info.duration_s, cuts, info.orientation, audio)
+        except (ReferenceError, ProbeError, AudioError, HTTPException, MediaNotFound) as exc:
+            storage.delete(media_id)
+            raise ReferenceError(getattr(exc, "detail", None) or str(exc)) from exc
+        storage.save_json(media_id, "reference.json",
+                          Reference(media_id=media_id, url=meta["url"], site=site, title=meta["title"],
+                                    uploader=meta["uploader"], style=style).model_dump())
+        log.info("Reference %s from %s: %s", media_id, site, style.summary)
+        return "reference.json"
+
+    return jobs.submit(media_id, "reference", work)
+
+
+@app.get("/api/references", response_model=list[Reference])
+def list_references(storage: LocalStorage = Depends(get_storage)) -> list[Reference]:
+    """Reference videos that finished measuring, newest first."""
+    refs = [Reference(**storage.load_json(i, "reference.json")) for i in storage.ids_with("reference.json")]
+    return [r for r in refs if r.style is not None]
+
+
+@app.get("/api/references/{media_id}", response_model=Reference)
+def get_reference(media_id: str, storage: LocalStorage = Depends(get_storage)) -> Reference:
+    try:
+        data = storage.load_json(media_id, "reference.json")
+    except MediaNotFound as exc:
+        raise HTTPException(404, "Reference not found") from exc
+    if data is None:
+        raise HTTPException(404, "Reference not found")
+    return Reference(**data)
 
 
 # ---------------------------------------------------------------- timeline chat
